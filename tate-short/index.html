@@ -888,11 +888,20 @@ $('file').addEventListener('change', e => {
   const f = e.target.files && e.target.files[0]; if (!f) return;
   if (fileURL) URL.revokeObjectURL(fileURL);
   fileURL = URL.createObjectURL(f);
-  $('fname').textContent = f.name + '(' + (f.size/1048576).toFixed(1) + 'MB)';
+  $('fname').textContent = f.name + '(' + (f.size/1048576).toFixed(1) + 'MB) 読み込み中…';
   msg.textContent = '';
+  // 再生ボタンの中で読み込みを待つとiPhoneで再生が始まらないことがあるため、先に読み込む
+  setupAudio();
+  audio.addEventListener('loadedmetadata', () => {
+    $('fname').textContent = f.name + '(' + (f.size/1048576).toFixed(1) + 'MB / ' + Math.round(audio.duration) + '秒) 準備OK';
+  }, { once: true });
+  audio.addEventListener('error', () => {
+    msg.textContent = '曲を読み込めませんでした。別のファイル（MP3など）で試してください';
+  }, { once: true });
+  audio.load();
 });
 function setupAudio(){
-  audio = new Audio(); audio.src = fileURL; audio.preload = 'auto'; audio.crossOrigin = 'anonymous';
+  audio = new Audio(); audio.src = fileURL; audio.preload = 'auto';
   actx = actx || new (window.AudioContext || window.webkitAudioContext)();
   const src = actx.createMediaElementSource(audio);
   analyser = actx.createAnalyser(); analyser.fftSize = 512; analyser.smoothingTimeConstant = .82;
@@ -914,28 +923,41 @@ function resize(){
 }
 addEventListener('resize', resize); resize();
 
-goBtn.addEventListener('click', async () => {
+goBtn.addEventListener('click', () => {
   if (!ready) return;
   dur = Math.max(10, Math.min(60, +$('len').value || 30));
   startAt = Math.max(0, +$('start').value || 0);
-  try {
-    if (fileURL){
-      setupAudio();
-      await actx.resume();
-      await new Promise((res, rej) => { audio.addEventListener('loadedmetadata', res, {once:true}); audio.addEventListener('error', () => rej(new Error('曲を読み込めませんでした')), {once:true}); audio.load(); });
-      if (startAt + dur > audio.duration) startAt = Math.max(0, audio.duration - dur);
-      audio.currentTime = startAt;
-    }
-  } catch (e){ msg.textContent = String(e.message || e); return; }
+  msg.textContent = '';
+  let playPromise = null, el = null;
+  if (fileURL){
+    if (!audio) setupAudio();
+    el = audio;
+    if (isFinite(el.duration) && startAt + dur > el.duration) startAt = Math.max(0, el.duration - dur);
+    try { el.currentTime = startAt; } catch (e){}
+    if (gainNode) gainNode.gain.value = 0;
+    if (actx && actx.state === 'suspended') actx.resume();
+    // iPhoneでは、タップの処理の中で即座にplay()を呼ばないと再生が始まらないことがある
+    try { playPromise = el.play(); } catch (e){ playPromise = Promise.reject(e); }
+  }
   frame.classList.toggle('land', $('fmt1').checked); resize();
   applyBg($('bg1').checked);
   $('recresult').classList.remove('on');
-  await startRec();
-  if (fileURL){
-    try { await audio.play(); }
-    catch (e){ stopRec(); msg.textContent = String(e.message || e); return; }
-  }
+  startRec();
   ui.classList.add('hide'); playing = true; t0 = performance.now();
+  if (playPromise && playPromise.catch){
+    playPromise.catch(e => {
+      msg.textContent = '曲を再生できませんでした（' + (e && e.name ? e.name + ': ' : '') + String(e && e.message || e) + '）。曲なしで続けます';
+    });
+  }
+  if (el){
+    // 曲が始まらなくても画面が止まったままにならないよう、時間進行に切り替える
+    setTimeout(() => {
+      if (playing && audio === el && el.paused && !el.ended){
+        msg.textContent = '曲が始まらなかったため、曲なしで続けています';
+        audio = null; analyser = null;
+      }
+    }, 3000);
+  }
 });
 frame.addEventListener('click', () => { if (!playing && ui.classList.contains('hide')){ ui.classList.remove('hide'); } });
 
@@ -948,7 +970,7 @@ function frameLoop(){
   if (playing){
     const t = audio ? (audio.currentTime - startAt) : (performance.now() - t0)/1000;
     p = Math.max(0, Math.min(1, t / dur));
-    if (t >= dur){ playing = false; if (recorder) recStopPending = true; if (audio) audio.pause(); capEl.classList.remove('on'); titleEl.classList.remove('on'); setTimeout(()=>{ ui.classList.remove('hide'); goBtn.textContent = 'もう一度'; if (audio){ try{ audio.src=''; }catch(_){} } }, 1500); }
+    if (t >= dur){ playing = false; if (recorder) recStopPending = true; if (audio) audio.pause(); capEl.classList.remove('on'); titleEl.classList.remove('on'); setTimeout(()=>{ ui.classList.remove('hide'); goBtn.textContent = 'もう一度'; }, 1500); }
     if (audio && gainNode){ // フェードイン0.6秒/フェードアウト2.5秒
       const fi = Math.min(1, t/0.6), fo = Math.min(1, Math.max(0, (dur - t)/2.5));
       gainNode.gain.value = Math.max(0, Math.min(fi, fo));
@@ -1028,7 +1050,16 @@ function restoreRenderer(){
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
   resize();
 }
-async function startRec(){
+function startRec(){
+  try { return startRecInner(); }
+  catch (e){
+    recorder = null;
+    try { restoreRenderer(); } catch (_) {}
+    msg.textContent = '録画を開始できませんでした（' + String(e && e.message || e) + '）。再生は続けます';
+    return false;
+  }
+}
+function startRecInner(){
   const sel = document.querySelector('input[name=rec]:checked');
   const q = sel ? +sel.value : 0;
   if (!q) return false;
@@ -1048,22 +1079,15 @@ async function startRec(){
   recTrack = stream.getVideoTracks()[0] || null;
   try {
     actx = actx || new (window.AudioContext || window.webkitAudioContext)();
-    if (actx.state === 'suspended'){
-      await Promise.race([actx.resume(), new Promise(r => setTimeout(r, 800))]);
+    if (actx.state === 'suspended') actx.resume();
+    recDest = actx.createMediaStreamDestination();
+    if (gainNode) gainNode.connect(recDest);
+    else {
+      const g = actx.createGain(); g.gain.value = 0;
+      const o = actx.createOscillator(); o.connect(g); g.connect(recDest); o.start();
+      recSilent = { o, g };
     }
-    if (actx.state === 'running'){
-      recDest = actx.createMediaStreamDestination();
-      if (gainNode) gainNode.connect(recDest);
-      else {
-        const g = actx.createGain(); g.gain.value = 0;
-        const o = actx.createOscillator(); o.connect(g); g.connect(recDest); o.start();
-        recSilent = { o, g };
-      }
-      recDest.stream.getAudioTracks().forEach(t => stream.addTrack(t));
-    } else {
-      // 音声が止まったままだと録画全体が進まないブラウザがあるため、映像のみで録る
-      msg.textContent = '音声を開始できなかったため、映像のみで録画します';
-    }
+    recDest.stream.getAudioTracks().forEach(t => stream.addTrack(t));
   } catch (e){}
   recMime = pickRecMime();
   const opts = { videoBitsPerSecond: q >= 1080 ? 12000000 : 8000000, audioBitsPerSecond: 192000 };
@@ -1082,9 +1106,15 @@ async function startRec(){
   recChunks = [];
   recorder.ondataavailable = e => { if (e.data && e.data.size) recChunks.push(e.data); };
   recorder.onstop = finishRec;
+  recorder.onerror = e => { msg.textContent = '録画でエラーが出ました（' + String(e && e.error && e.error.message || e) + '）'; };
   recCapOp = 0; recTitleOp = 0; recCapText = ''; recLastDraw = 0; recStopPending = false;
   recStartedAt = performance.now();
-  recorder.start(250);
+  try { recorder.start(250); }
+  catch (e){
+    recorder = null; restoreRenderer();
+    msg.textContent = '録画を開始できませんでした（' + String(e && e.message || e) + '）。再生は続けます';
+    return false;
+  }
   // 描画が重くても録画のフレームレートと音声のmuxが止まらないよう、合成はタイマーでも駆動する
   recTimer = setInterval(() => drawRec(false), 33);
   recBadge.classList.add('on'); recStopBtn.classList.add('on');
