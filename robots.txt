@@ -1,0 +1,5 @@
+User-agent: *
+Allow: /
+Disallow: /tate-short/
+
+Sitemap: https://mienai-rinjin-tachi.pages.dev/sitemap.xml
